@@ -1,0 +1,351 @@
+using System.Text.Json;
+
+namespace ClockwheelGen;
+
+public sealed class MainForm : Form
+{
+    private const string AppTitle = "Clockwheel Generator";
+    private static readonly string[] PlaylistExts = { ".m3u", ".m3u8" };
+
+    private readonly Dictionary<string, List<Track>> _playlists = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _paths = new(StringComparer.OrdinalIgnoreCase); // pool name -> file path
+    private readonly ListBox _poolList = new() { Dock = DockStyle.Fill, AllowDrop = true };
+    private readonly ListBox _templateList = new() { Dock = DockStyle.Fill };
+    private readonly ComboBox _mode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
+    private readonly NumericUpDown _sep = new() { Minimum = 0, Maximum = 10000, Value = 60, Width = 70 };
+    private readonly NumericUpDown _total = new() { Minimum = 1, Maximum = 100000, Value = 100, Width = 70 };
+    private readonly CheckBox _finishTemplate = new() { Text = "Finish on template boundary", AutoSize = true, Checked = true, Margin = new Padding(8, 5, 3, 0) };
+    private readonly ComboBox _outEnc = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill };
+    private readonly Button _save = new() { Text = "Save M3U...", AutoSize = true, Enabled = false };
+    private List<Track>? _lastResult;
+    private string? _sessionPath;
+
+    public MainForm()
+    {
+        Text = AppTitle;
+        Size = new Size(900, 660);
+
+        _mode.Items.AddRange(new object[] { "Minutes", "Songs" });
+        _mode.SelectedIndex = 0;
+        _outEnc.Items.AddRange(new object[] { "UTF-8", "UTF-8 with BOM", "Windows-1252 (ANSI)" });
+        _outEnc.SelectedIndex = 0;
+
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+
+        root.Controls.Add(Group("Input playlists (drag .m3u files here, double-click to add to template)", _poolList,
+            Btn("Add M3U...", AddPlaylistDialog), Btn("Remove", RemovePlaylist)), 0, 0);
+        root.Controls.Add(Group("Clock template (in order)", _templateList,
+            Btn("Add slot", AddSlot), Btn("Remove", RemoveSlot), Btn("Up", () => Move(-1)), Btn("Down", () => Move(1))), 1, 0);
+
+        var settings = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+        settings.Controls.Add(new Label { Text = "Artist separation:", AutoSize = true, Margin = new Padding(3, 8, 3, 0) });
+        settings.Controls.Add(_sep);
+        settings.Controls.Add(_mode);
+        settings.Controls.Add(new Label { Text = "Minimum songs to generate:", AutoSize = true, Margin = new Padding(15, 8, 3, 0) });
+        settings.Controls.Add(_total);
+        settings.Controls.Add(_finishTemplate);
+        settings.Controls.Add(new Label { Text = "Output encoding:", AutoSize = true, Margin = new Padding(15, 8, 3, 0) });
+        settings.Controls.Add(_outEnc);
+        settings.Controls.Add(Btn("Generate", Generate));
+        settings.Controls.Add(_save);
+        _save.Click += (_, _) => SaveM3u();
+        root.Controls.Add(settings, 0, 1);
+        root.SetColumnSpan(settings, 2);
+
+        root.Controls.Add(_log, 0, 2);
+        root.SetColumnSpan(_log, 2);
+        Controls.Add(root);
+
+        // Menu (added after the root panel so it docks above it)
+        var menu = new MenuStrip();
+        var file = new ToolStripMenuItem("&File");
+        file.DropDownItems.Add(new ToolStripMenuItem("&New session", null, (_, _) => NewSession()) { ShortcutKeys = Keys.Control | Keys.N });
+        file.DropDownItems.Add(new ToolStripMenuItem("&Open session...", null, (_, _) => OpenSession()) { ShortcutKeys = Keys.Control | Keys.O });
+        file.DropDownItems.Add(new ToolStripMenuItem("&Save session", null, (_, _) => SaveSession(false)) { ShortcutKeys = Keys.Control | Keys.S });
+        file.DropDownItems.Add(new ToolStripMenuItem("Save session &as...", null, (_, _) => SaveSession(true)) { ShortcutKeys = Keys.Control | Keys.Shift | Keys.S });
+        file.DropDownItems.Add(new ToolStripSeparator());
+        file.DropDownItems.Add(new ToolStripMenuItem("E&xit", null, (_, _) => Close()));
+        menu.Items.Add(file);
+        Controls.Add(menu);
+        MainMenuStrip = menu;
+
+        // Drag & drop of playlist files onto the input list
+        _poolList.DragEnter += OnDragEnter;
+        _poolList.DragDrop += OnDragDrop;
+
+        // Double-click an input entry to append it to the template
+        _poolList.MouseDoubleClick += (_, e) =>
+        {
+            var i = _poolList.IndexFromPoint(e.Location);
+            if (i >= 0) _templateList.Items.Add(_poolList.Items[i]);
+        };
+    }
+
+    // ---------- UI helpers ----------
+
+    private static Button Btn(string text, Action click)
+    {
+        var b = new Button { Text = text, AutoSize = true };
+        b.Click += (_, _) => click();
+        return b;
+    }
+
+    private static GroupBox Group(string title, ListBox list, params Button[] buttons)
+    {
+        var g = new GroupBox { Text = title, Dock = DockStyle.Fill };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
+        bar.Controls.AddRange(buttons);
+        g.Controls.Add(list);
+        g.Controls.Add(bar);
+        return g;
+    }
+
+    private void Log(string s) => _log.AppendText(s + Environment.NewLine);
+
+    private void UpdateTitle() =>
+        Text = _sessionPath == null ? AppTitle : $"{AppTitle} - {Path.GetFileName(_sessionPath)}";
+
+    // ---------- Playlists ----------
+
+    private void AddPlaylistDialog()
+    {
+        using var dlg = new OpenFileDialog { Filter = "Playlists (*.m3u;*.m3u8)|*.m3u;*.m3u8", Multiselect = true };
+        if (dlg.ShowDialog() != DialogResult.OK) return;
+        foreach (var f in dlg.FileNames) LoadPlaylist(f);
+    }
+
+    private void OnDragEnter(object? sender, DragEventArgs e)
+    {
+        e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    private void OnDragDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] files) return;
+        foreach (var f in files)
+        {
+            if (PlaylistExts.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase)) LoadPlaylist(f);
+            else Log($"Ignored dropped file (not .m3u/.m3u8): {f}");
+        }
+    }
+
+    // Loads a playlist into the pool list. Returns true on success.
+    private bool LoadPlaylist(string file, string? nameOverride = null)
+    {
+        try
+        {
+            var full = Path.GetFullPath(file);
+            if (_paths.Values.Contains(full, StringComparer.OrdinalIgnoreCase))
+            {
+                Log($"Already loaded: {full}");
+                return false;
+            }
+            var baseName = nameOverride ?? Path.GetFileNameWithoutExtension(full);
+            var name = baseName;
+            for (var n = 2; _playlists.ContainsKey(name); n++) name = $"{baseName} ({n})";
+
+            var tracks = M3uParser.Load(full);
+            _playlists[name] = tracks;
+            _paths[name] = full;
+            _poolList.Items.Add(name);
+            Log($"Loaded '{name}': {tracks.Count} tracks, {tracks.Count(t => t.ArtistKey.Length == 0)} without artist info.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"Failed to load {file}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void RemovePlaylist()
+    {
+        if (_poolList.SelectedItem is not string name) return;
+        _playlists.Remove(name);
+        _paths.Remove(name);
+        _poolList.Items.Remove(name);
+    }
+
+    // ---------- Template ----------
+
+    private void AddSlot()
+    {
+        if (_poolList.SelectedItem is string name) _templateList.Items.Add(name);
+    }
+
+    private void RemoveSlot()
+    {
+        if (_templateList.SelectedIndex >= 0) _templateList.Items.RemoveAt(_templateList.SelectedIndex);
+    }
+
+    private void Move(int delta)
+    {
+        var i = _templateList.SelectedIndex;
+        var j = i + delta;
+        if (i < 0 || j < 0 || j >= _templateList.Items.Count) return;
+        var item = _templateList.Items[i];
+        _templateList.Items.RemoveAt(i);
+        _templateList.Items.Insert(j, item);
+        _templateList.SelectedIndex = j;
+    }
+
+    // ---------- Generate / save M3U ----------
+
+    private void Generate()
+    {
+        var template = _templateList.Items.Cast<string>().ToList();
+        var opt = new GeneratorOptions
+        {
+            Mode = _mode.SelectedIndex == 0 ? SeparationMode.Minutes : SeparationMode.Songs,
+            Separation = (double)_sep.Value,
+            TotalSongs = (int)_total.Value,
+            FinishTemplate = _finishTemplate.Checked
+        };
+        var res = ClockwheelGenerator.Generate(_playlists, template, opt);
+        _lastResult = res.Tracks;
+        foreach (var w in res.Warnings) Log("WARNING: " + w);
+        Log($"Generated {res.Tracks.Count} tracks, running time {FormatDuration(res.Duration)} " +
+            $"(minimum was {opt.TotalSongs}) with {res.Warnings.Count} warnings.");
+        if (res.EstimatedDurations > 0)
+            Log($"Note: {res.EstimatedDurations} tracks had no duration info and were estimated at " +
+                $"{opt.DefaultDuration.TotalMinutes:0.#} min each.");
+        _save.Enabled = res.Tracks.Count > 0;
+    }
+
+    private static string FormatDuration(TimeSpan d) => $"{(int)d.TotalHours}:{d.Minutes:00}:{d.Seconds:00}";
+
+    private void SaveM3u()
+    {
+        if (_lastResult == null) return;
+        using var dlg = new SaveFileDialog { Filter = "M3U playlist (*.m3u;*.m3u8)|*.m3u;*.m3u8", FileName = "master.m3u" };
+        if (dlg.ShowDialog() != DialogResult.OK) return;
+        System.Text.Encoding enc = _outEnc.SelectedIndex switch
+        {
+            1 => new System.Text.UTF8Encoding(true),
+            2 => System.Text.Encoding.GetEncoding(1252, System.Text.EncoderFallback.ExceptionFallback,
+                                                  System.Text.DecoderFallback.ReplacementFallback),
+            _ => new System.Text.UTF8Encoding(false)
+        };
+        try
+        {
+            M3uWriter.Save(dlg.FileName, _lastResult, enc);
+            Log($"Saved {dlg.FileName} ({_outEnc.SelectedItem})");
+        }
+        catch (System.Text.EncoderFallbackException ex)
+        {
+            Log($"Can't save as Windows-1252: a character isn't representable ({ex.Message}). Choose a UTF-8 option.");
+        }
+    }
+
+    // ---------- Sessions ----------
+
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
+    private void ClearAll()
+    {
+        _playlists.Clear();
+        _paths.Clear();
+        _poolList.Items.Clear();
+        _templateList.Items.Clear();
+        _lastResult = null;
+        _save.Enabled = false;
+    }
+
+    private void NewSession()
+    {
+        ClearAll();
+        _sessionPath = null;
+        UpdateTitle();
+        Log("New session.");
+    }
+
+    private SessionFile BuildSession() => new()
+    {
+        Playlists = _poolList.Items.Cast<string>().Select(n => new PlaylistRef(n, _paths[n])).ToList(),
+        Template = _templateList.Items.Cast<string>().ToList(),
+        Mode = _mode.SelectedItem?.ToString() ?? "Minutes",
+        Separation = _sep.Value,
+        TotalSongs = (int)_total.Value,
+        FinishOnTemplateBoundary = _finishTemplate.Checked,
+        OutputEncoding = _outEnc.SelectedItem?.ToString() ?? "UTF-8"
+    };
+
+    private void SaveSession(bool saveAs)
+    {
+        var path = _sessionPath;
+        if (saveAs || path == null)
+        {
+            using var dlg = new SaveFileDialog
+            {
+                Filter = "Clockwheel session (*.cwsession)|*.cwsession",
+                DefaultExt = "cwsession",
+                FileName = path == null ? "session.cwsession" : Path.GetFileName(path)
+            };
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            path = dlg.FileName;
+        }
+        try
+        {
+            File.WriteAllText(path, JsonSerializer.Serialize(BuildSession(), JsonOpts));
+            _sessionPath = path;
+            UpdateTitle();
+            Log($"Session saved: {path}");
+        }
+        catch (Exception ex) { Log($"Failed to save session: {ex.Message}"); }
+    }
+
+    private void OpenSession()
+    {
+        using var dlg = new OpenFileDialog { Filter = "Clockwheel session (*.cwsession)|*.cwsession|All files (*.*)|*.*" };
+        if (dlg.ShowDialog() != DialogResult.OK) return;
+
+        SessionFile? s;
+        try { s = JsonSerializer.Deserialize<SessionFile>(File.ReadAllText(dlg.FileName)); }
+        catch (Exception ex) { Log($"Failed to read session: {ex.Message}"); return; }
+        if (s == null) { Log("Session file is empty."); return; }
+
+        ClearAll();
+        var sessionDir = Path.GetDirectoryName(Path.GetFullPath(dlg.FileName)) ?? "";
+
+        foreach (var p in s.Playlists)
+        {
+            var file = p.Path;
+            if (!File.Exists(file))
+            {
+                // Fallback: same filename next to the session file (handy if the folder was moved)
+                var alt = Path.Combine(sessionDir, Path.GetFileName(file));
+                if (File.Exists(alt)) file = alt;
+                else { Log($"WARNING: playlist file not found: {p.Path}"); continue; }
+            }
+            LoadPlaylist(file, p.Name);
+        }
+
+        foreach (var slot in s.Template)
+        {
+            _templateList.Items.Add(slot);
+            if (!_playlists.ContainsKey(slot)) Log($"WARNING: template slot '{slot}' refers to a playlist that isn't loaded.");
+        }
+
+        SetCombo(_mode, s.Mode);
+        SetCombo(_outEnc, s.OutputEncoding);
+        _sep.Value = Math.Clamp(s.Separation, _sep.Minimum, _sep.Maximum);
+        _total.Value = Math.Clamp(s.TotalSongs, (int)_total.Minimum, (int)_total.Maximum);
+        _finishTemplate.Checked = s.FinishOnTemplateBoundary;
+
+        _sessionPath = dlg.FileName;
+        UpdateTitle();
+        Log($"Session loaded: {dlg.FileName}");
+    }
+
+    private static void SetCombo(ComboBox box, string text)
+    {
+        var i = box.Items.IndexOf(text);
+        box.SelectedIndex = i >= 0 ? i : 0;
+    }
+}
