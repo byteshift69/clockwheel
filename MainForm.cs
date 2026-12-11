@@ -21,6 +21,12 @@ public sealed class MainForm : Form
     private List<Track>? _lastResult;
     private string? _sessionPath;
 
+    // Template drag-to-reorder state
+    private const string SlotFormat = "ClockwheelGen.TemplateSlotIndex";
+    private int _dragIndex = -1;        // slot under the mouse when the button went down
+    private Point _dragStart;
+    private int _dropIndex = -1;        // insertion position (0..Count) while dragging, -1 = none
+
     public MainForm()
     {
         Text = AppTitle;
@@ -79,12 +85,99 @@ public sealed class MainForm : Form
         _poolList.DragEnter += OnDragEnter;
         _poolList.DragDrop += OnDragDrop;
 
+        // Drag slots within the template to reorder them
+        SetupTemplateDragDrop();
+
         // Double-click an input entry to append it to the template
         _poolList.MouseDoubleClick += (_, e) =>
         {
             var i = _poolList.IndexFromPoint(e.Location);
             if (i >= 0) _templateList.Items.Add(_poolList.Items[i]);
         };
+    }
+
+    // ---------- Template drag-to-reorder ----------
+
+    private void SetupTemplateDragDrop()
+    {
+        _templateList.AllowDrop = true;
+        _templateList.DrawMode = DrawMode.OwnerDrawFixed;   // lets us draw the insertion line
+        _templateList.DrawItem += DrawTemplateItem;
+
+        _templateList.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            _dragIndex = _templateList.IndexFromPoint(e.Location);
+            _dragStart = e.Location;
+        };
+        _templateList.MouseUp += (_, _) => _dragIndex = -1;
+        _templateList.MouseMove += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left || _dragIndex < 0) return;
+            var d = SystemInformation.DragSize;
+            if (Math.Abs(e.X - _dragStart.X) < d.Width / 2 && Math.Abs(e.Y - _dragStart.Y) < d.Height / 2) return;
+            var idx = _dragIndex;
+            _dragIndex = -1;
+            _templateList.DoDragDrop(new DataObject(SlotFormat, idx), DragDropEffects.Move);
+        };
+
+        _templateList.DragEnter += TemplateDragOver;
+        _templateList.DragOver += TemplateDragOver;
+        _templateList.DragLeave += (_, _) => { _dropIndex = -1; _templateList.Invalidate(); };
+        _templateList.DragDrop += (_, e) =>
+        {
+            var to = _dropIndex;
+            _dropIndex = -1;
+            if (e.Data?.GetDataPresent(SlotFormat) == true && e.Data.GetData(SlotFormat) is int from
+                && from >= 0 && from < _templateList.Items.Count && to >= 0)
+            {
+                var target = to > from ? to - 1 : to;   // account for the removed item
+                if (target != from)
+                {
+                    var item = _templateList.Items[from];
+                    _templateList.Items.RemoveAt(from);
+                    _templateList.Items.Insert(target, item);
+                }
+                _templateList.SelectedIndex = target;
+            }
+            _templateList.Invalidate();
+        };
+    }
+
+    private void TemplateDragOver(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(SlotFormat) != true) { e.Effect = DragDropEffects.None; return; }
+        e.Effect = DragDropEffects.Move;
+
+        var pt = _templateList.PointToClient(new Point(e.X, e.Y));
+        var i = _templateList.IndexFromPoint(pt);
+        int pos;
+        if (i < 0) pos = _templateList.Items.Count;
+        else
+        {
+            var r = _templateList.GetItemRectangle(i);
+            pos = pt.Y > r.Top + r.Height / 2 ? i + 1 : i;   // upper half = before, lower half = after
+        }
+        if (pos != _dropIndex) { _dropIndex = pos; _templateList.Invalidate(); }
+    }
+
+    private void DrawTemplateItem(object? sender, DrawItemEventArgs e)
+    {
+        e.DrawBackground();
+        if (e.Index >= 0)
+            TextRenderer.DrawText(e.Graphics, _templateList.Items[e.Index].ToString(), e.Font ?? _templateList.Font,
+                e.Bounds, e.ForeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+
+        // Insertion marker: above the target item, or below the last item when dropping at the end
+        if (_dropIndex >= 0)
+        {
+            using var pen = new Pen(SystemColors.HotTrack, 2);
+            if (e.Index == _dropIndex)
+                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Top + 1, e.Bounds.Right, e.Bounds.Top + 1);
+            else if (_dropIndex == _templateList.Items.Count && e.Index == _dropIndex - 1)
+                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        }
+        e.DrawFocusRectangle();
     }
 
     // ---------- UI helpers ----------
