@@ -1,4 +1,4 @@
-BYTESHiFT Clockwheel Format Playlist Generator
+## BYTESHiFT Clockwheel Format Playlist Generator
 
 <img width="886" height="653" alt="image" src="https://github.com/user-attachments/assets/4b82b266-5770-49b5-a143-88d8c0c73873" />
 
@@ -6,4 +6,10 @@ This is a 'Clockwheel' format playlist generator, for radio station use. Input i
 
 This is written in C# using the .NET 8 runtime. Claude assisted in the creation of this code.
 If you would like to listen to a station powered by this generator, please visit https://brazi.net
-Build instructions and binaries coming soon.
+
+To build on Windows:
+ 1. Download the .NET 8 SDK installer for your platform from https://dotnet.microsoft.com/en-us/download/dotnet/8.0 and install
+ 2. Clone or download this repo's files into the directory of your choice
+ 3. Open a Powershell window into the directory you chose above
+ 4. Execute `dotnet run` to directly compile and run
+ 5. To build a standalone executable (large), execute: `dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true`, Substituting your architecture for 'win-x64' if necessary. The compiled executable can be found underneath your directory in `bin\Release\net8.0-windows\win-x64\publish' (again substituting your architecture for 'win-x64')
