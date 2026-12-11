@@ -6,3 +6,4 @@ This is a 'Clockwheel' format playlist generator, for radio station use. Input i
 
 This is written in C# using the .NET 8 runtime. Claude assisted in the creation of this code.
 If you would like to listen to a station powered by this generator, please visit https://brazi.net
+Build instructions and binaries coming soon.
