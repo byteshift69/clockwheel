@@ -117,13 +117,8 @@ public sealed class MainForm : Form
             _dragStart = e.Location;
             if (_dragIndex < 0) return;
 
-            // A plain click on an already-selected slot would normally collapse a multi-selection
-            // before we get the event, so use the selection captured just before the click.
-            var plain = (ModifierKeys & (Keys.Control | Keys.Shift)) == 0;
-            var before = _templateList.SelectionBeforeClick;
-            _dragSet = plain && before.Contains(_dragIndex)
-                ? before
-                : _templateList.SelectedIndices.Cast<int>().ToArray();
+            // The list leaves a multi-selection intact when you press on one of its selected slots
+            _dragSet = _templateList.SelectedIndices.Cast<int>().ToArray();
             if (!_dragSet.Contains(_dragIndex)) _dragIndex = -1;   // e.g. Ctrl-click that deselected it
         };
         _templateList.MouseUp += (_, _) => _dragIndex = -1;
@@ -135,11 +130,7 @@ public sealed class MainForm : Form
             var set = _dragSet;
             _dragIndex = -1;
 
-            // Put the multi-selection back if the initial click collapsed it
-            _templateList.BeginUpdate();
-            _templateList.ClearSelected();
-            foreach (var i in set) _templateList.SetSelected(i, true);
-            _templateList.EndUpdate();
+            _templateList.CancelPendingClick();   // we're dragging, so the click must not collapse the selection
 
             _templateList.DoDragDrop(new DataObject(SlotFormat, set), DragDropEffects.Move);
         };
@@ -507,19 +498,58 @@ public sealed class MainForm : Form
     }
 }
 
-// A ListBox that remembers which items were selected just before a left-click. A plain click on one
-// item of a multi-selection collapses the selection before MouseDown is raised, which would make it
-// impossible to drag several items together.
+// A ListBox for dragging several selected items at once. Normally, pressing the mouse on one item of a
+// multi-selection immediately collapses the selection to that item, so the other items appear
+// deselected before the drag can begin. This control swallows that press instead: the selection stays
+// visible, and it only collapses to the clicked item if the button is released without a drag.
 internal sealed class SlotListBox : ListBox
 {
     private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_LBUTTONUP = 0x0202;
 
-    public int[] SelectionBeforeClick { get; private set; } = Array.Empty<int>();
+    private int _pendingCollapse = -1;   // item to select alone if the press turns out to be a plain click
+
+    // Called by the form when a drag starts, so releasing the button won't collapse the selection.
+    public void CancelPendingClick()
+    {
+        _pendingCollapse = -1;
+        Capture = false;
+    }
 
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WM_LBUTTONDOWN)
-            SelectionBeforeClick = SelectedIndices.Cast<int>().ToArray();
+        {
+            var lp = m.LParam.ToInt64();
+            var x = unchecked((short)(lp & 0xFFFF));
+            var y = unchecked((short)((lp >> 16) & 0xFFFF));
+            var hit = IndexFromPoint(x, y);
+            var plain = (ModifierKeys & (Keys.Control | Keys.Shift)) == 0;
+
+            if (plain && hit >= 0 && SelectedIndices.Count > 1 && GetSelected(hit))
+            {
+                if (!Focused) Focus();
+                _pendingCollapse = hit;
+                Capture = true;   // keep receiving MouseMove/MouseUp for this press
+                OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, y, 0));
+                return;           // don't let the native control collapse the selection
+            }
+        }
+
         base.WndProc(ref m);
+
+        if (m.Msg == WM_LBUTTONUP && _pendingCollapse >= 0)
+        {
+            var hit = _pendingCollapse;
+            _pendingCollapse = -1;
+            Capture = false;
+            if (hit < Items.Count)
+            {
+                BeginUpdate();
+                ClearSelected();
+                SetSelected(hit, true);
+                EndUpdate();
+            }
+        }
     }
 }
