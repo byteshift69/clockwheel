@@ -10,7 +10,7 @@ public sealed class MainForm : Form
     private readonly Dictionary<string, List<Track>> _playlists = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _paths = new(StringComparer.OrdinalIgnoreCase); // pool name -> file path
     private readonly ListBox _poolList = new() { Dock = DockStyle.Fill, AllowDrop = true };
-    private readonly SlotListBox _templateList = new() { Dock = DockStyle.Fill, SelectionMode = SelectionMode.MultiExtended };
+    private readonly ListBox _templateList = new() { Dock = DockStyle.Fill };
     private readonly ComboBox _mode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
     private readonly NumericUpDown _sep = new() { Minimum = 0, Maximum = 10000, Value = 60, Width = 70 };
     private readonly NumericUpDown _total = new() { Minimum = 1, Maximum = 100000, Value = 100, Width = 70 };
@@ -23,7 +23,6 @@ public sealed class MainForm : Form
 
     // Template drag-to-reorder state
     private const string SlotFormat = "ClockwheelGen.TemplateSlotIndex";
-    private int[] _dragSet = Array.Empty<int>();   // slots that will be dragged together
     private int _dragIndex = -1;        // slot under the mouse when the button went down
     private Point _dragStart;
     private const string PoolFormat = "ClockwheelGen.PoolName";
@@ -115,11 +114,6 @@ public sealed class MainForm : Form
             if (e.Button != MouseButtons.Left) return;
             _dragIndex = _templateList.IndexFromPoint(e.Location);
             _dragStart = e.Location;
-            if (_dragIndex < 0) return;
-
-            // The list leaves a multi-selection intact when you press on one of its selected slots
-            _dragSet = _templateList.SelectedIndices.Cast<int>().ToArray();
-            if (!_dragSet.Contains(_dragIndex)) _dragIndex = -1;   // e.g. Ctrl-click that deselected it
         };
         _templateList.MouseUp += (_, _) => _dragIndex = -1;
         _templateList.MouseMove += (_, e) =>
@@ -127,12 +121,9 @@ public sealed class MainForm : Form
             if (e.Button != MouseButtons.Left || _dragIndex < 0) return;
             var d = SystemInformation.DragSize;
             if (Math.Abs(e.X - _dragStart.X) < d.Width / 2 && Math.Abs(e.Y - _dragStart.Y) < d.Height / 2) return;
-            var set = _dragSet;
+            var idx = _dragIndex;
             _dragIndex = -1;
-
-            _templateList.CancelPendingClick();   // we're dragging, so the click must not collapse the selection
-
-            _templateList.DoDragDrop(new DataObject(SlotFormat, set), DragDropEffects.Move);
+            _templateList.DoDragDrop(new DataObject(SlotFormat, idx), DragDropEffects.Move);
         };
 
         _templateList.DragEnter += TemplateDragOver;
@@ -149,22 +140,17 @@ public sealed class MainForm : Form
                 _templateList.Items.Insert(at, poolName);
                 _templateList.SelectedIndex = at;
             }
-            else if (to >= 0 && e.Data?.GetData(SlotFormat) is int[] moved && moved.Length > 0)
+            else if (e.Data?.GetDataPresent(SlotFormat) == true && e.Data.GetData(SlotFormat) is int from
+                && from >= 0 && from < _templateList.Items.Count && to >= 0)
             {
-                var idxs = moved.Where(i => i >= 0 && i < _templateList.Items.Count).Distinct().OrderBy(i => i).ToList();
-                if (idxs.Count > 0)
+                var target = to > from ? to - 1 : to;   // account for the removed item
+                if (target != from)
                 {
-                    var target = to - idxs.Count(i => i < to);   // account for the removed items
-                    var contiguous = idxs[^1] - idxs[0] == idxs.Count - 1;
-                    if (!(contiguous && target == idxs[0]))      // otherwise nothing would change
-                    {
-                        var items = idxs.Select(i => _templateList.Items[i]).ToList();
-                        foreach (var i in Enumerable.Reverse(idxs)) _templateList.Items.RemoveAt(i);
-                        for (var k = 0; k < items.Count; k++) _templateList.Items.Insert(target + k, items[k]);
-                    }
-                    _templateList.ClearSelected();
-                    for (var k = 0; k < idxs.Count; k++) _templateList.SetSelected(target + k, true);
+                    var item = _templateList.Items[from];
+                    _templateList.Items.RemoveAt(from);
+                    _templateList.Items.Insert(target, item);
                 }
+                _templateList.SelectedIndex = target;
             }
             _templateList.Invalidate();
         };
@@ -323,24 +309,18 @@ public sealed class MainForm : Form
 
     private void RemoveSlot()
     {
-        foreach (var i in _templateList.SelectedIndices.Cast<int>().OrderByDescending(i => i).ToList())
-            _templateList.Items.RemoveAt(i);
+        if (_templateList.SelectedIndex >= 0) _templateList.Items.RemoveAt(_templateList.SelectedIndex);
     }
 
     private void Move(int delta)
     {
-        var sel = _templateList.SelectedIndices.Cast<int>().OrderBy(i => i).ToList();
-        if (sel.Count == 0) return;
-        if (delta < 0 ? sel[0] == 0 : sel[^1] == _templateList.Items.Count - 1) return;   // already at the edge
-        if (delta > 0) sel.Reverse();   // move the lowest items first when going down
-        foreach (var i in sel)
-        {
-            var item = _templateList.Items[i];
-            _templateList.Items.RemoveAt(i);
-            _templateList.Items.Insert(i + delta, item);
-        }
-        _templateList.ClearSelected();
-        foreach (var i in sel) _templateList.SetSelected(i + delta, true);
+        var i = _templateList.SelectedIndex;
+        var j = i + delta;
+        if (i < 0 || j < 0 || j >= _templateList.Items.Count) return;
+        var item = _templateList.Items[i];
+        _templateList.Items.RemoveAt(i);
+        _templateList.Items.Insert(j, item);
+        _templateList.SelectedIndex = j;
     }
 
     // ---------- Generate / save M3U ----------
@@ -495,61 +475,5 @@ public sealed class MainForm : Form
     {
         var i = box.Items.IndexOf(text);
         box.SelectedIndex = i >= 0 ? i : 0;
-    }
-}
-
-// A ListBox for dragging several selected items at once. Normally, pressing the mouse on one item of a
-// multi-selection immediately collapses the selection to that item, so the other items appear
-// deselected before the drag can begin. This control swallows that press instead: the selection stays
-// visible, and it only collapses to the clicked item if the button is released without a drag.
-internal sealed class SlotListBox : ListBox
-{
-    private const int WM_LBUTTONDOWN = 0x0201;
-    private const int WM_LBUTTONUP = 0x0202;
-
-    private int _pendingCollapse = -1;   // item to select alone if the press turns out to be a plain click
-
-    // Called by the form when a drag starts, so releasing the button won't collapse the selection.
-    public void CancelPendingClick()
-    {
-        _pendingCollapse = -1;
-        Capture = false;
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        if (m.Msg == WM_LBUTTONDOWN)
-        {
-            var lp = m.LParam.ToInt64();
-            var x = unchecked((short)(lp & 0xFFFF));
-            var y = unchecked((short)((lp >> 16) & 0xFFFF));
-            var hit = IndexFromPoint(x, y);
-            var plain = (ModifierKeys & (Keys.Control | Keys.Shift)) == 0;
-
-            if (plain && hit >= 0 && SelectedIndices.Count > 1 && GetSelected(hit))
-            {
-                if (!Focused) Focus();
-                _pendingCollapse = hit;
-                Capture = true;   // keep receiving MouseMove/MouseUp for this press
-                OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, y, 0));
-                return;           // don't let the native control collapse the selection
-            }
-        }
-
-        base.WndProc(ref m);
-
-        if (m.Msg == WM_LBUTTONUP && _pendingCollapse >= 0)
-        {
-            var hit = _pendingCollapse;
-            _pendingCollapse = -1;
-            Capture = false;
-            if (hit < Items.Count)
-            {
-                BeginUpdate();
-                ClearSelected();
-                SetSelected(hit, true);
-                EndUpdate();
-            }
-        }
     }
 }
